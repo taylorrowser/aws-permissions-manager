@@ -164,6 +164,18 @@ def evaluate(document, action, resource, **context):
             patterns = [patterns]
         return any(fnmatch.fnmatchcase(actual, resolves(p)) if wildcard else actual == resolves(p) for p in patterns)
 
+    def condition_matches(op, key, expected):
+        if op == "Null":
+            return ("true" if key not in context else "false") == expected
+        if op == "ForAnyValue:StringEquals":
+            return any(matches(value, expected, wildcard=False) for value in context.get(key, []))
+        if op == "ForAllValues:StringNotEquals":
+            return all(not matches(value, expected, wildcard=False) for value in context.get(key, []))
+        if op.endswith("IfExists") and key not in context:
+            return True
+        return matches(context.get(key, "\0"), expected,
+                       wildcard=op.removesuffix("IfExists").endswith("Like")) != ("Not" in op)
+
     effects = set()
     for s in document["Statement"]:
         if matches(action, s.get("Action", "*")) == matches(action, s.get("NotAction", [])):
@@ -171,11 +183,7 @@ def evaluate(document, action, resource, **context):
         if matches(resource, s.get("Resource", "*")) == matches(resource, s.get("NotResource", [])):
             continue
         for op, terms in s.get("Condition", {}).items():
-            if not all((("true" if k not in context else "false") == v) if op == "Null" else
-                       (op.endswith("IfExists") and k not in context) or
-                       matches(context.get(k, "\0"), v, wildcard=op.removesuffix("IfExists").endswith("Like"))
-                       != ("Not" in op)
-                       for k, v in terms.items()):
+            if not all(condition_matches(op, key, value) for key, value in terms.items()):
                 break
         else:
             effects.add(s["Effect"])
@@ -230,6 +238,32 @@ def test_workload_boundary_caps_identity_and_resource_policy_grants():
     assert evaluate(doc, "kms:Decrypt", key, **{"aws:ResourceTag/apm-project": PROJECT,
                                                "kms:ViaService": "secretsmanager.us-east-1.amazonaws.com"}) == "Allow"
     assert evaluate(doc, "ec2:CreateNetworkInterface", "*") == "Deny"
+
+
+def test_default_secret_key_requires_project_secret_and_secrets_manager():
+    doc = policy.workload_boundary(ACCOUNT, PROJECT)
+    key = f"arn:aws:kms:us-east-1:{ACCOUNT}:key/example"
+    context = {
+        "kms:ViaService": "secretsmanager.us-east-1.amazonaws.com",
+        "kms:ResourceAliases": ["alias/aws/secretsmanager"],
+        "kms:EncryptionContext:SecretARN": f"arn:aws:secretsmanager:us-east-1:{ACCOUNT}:secret:wl11-finance-app-db-abcdef",
+    }
+    assert evaluate(doc, "kms:Decrypt", key, **context) == "Allow"
+    assert evaluate(doc, "kms:Decrypt", key.replace(ACCOUNT, "000000000000"), **context) == "Deny"
+    assert evaluate(doc, "kms:Encrypt", key, **context) == "Deny"
+    for name in context:
+        assert evaluate(doc, "kms:Decrypt", key, **{k: v for k, v in context.items() if k != name}) == "Deny"
+    for name, value in [
+        ("kms:ViaService", "s3.us-east-1.amazonaws.com"),
+        ("kms:ViaService", "lambda.us-east-1.amazonaws.com"),
+        ("kms:ResourceAliases", ["alias/aws/lambda", "alias/unrelated"]),
+        ("kms:EncryptionContext:SecretARN", context["kms:EncryptionContext:SecretARN"].replace("wl11-finance-app-", "wl16-finance-app-test-")),
+        ("kms:EncryptionContext:SecretARN", context["kms:EncryptionContext:SecretARN"].replace(ACCOUNT, "000000000000")),
+    ]:
+        assert evaluate(doc, "kms:Decrypt", key, **{**context, name: value}) == "Deny"
+    assert evaluate(doc, "kms:Decrypt", key, **{
+        "aws:ResourceTag/apm-project": PROJECT, "kms:ViaService": "s3.us-east-1.amazonaws.com",
+    }) == "Allow"
 
 
 def test_vpc_opt_in_confines_eni_mutations_even_for_directly_assumed_credentials():

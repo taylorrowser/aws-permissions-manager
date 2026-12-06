@@ -37,8 +37,11 @@ For an existing boundary, use a new IAM policy version to apply intentional
 updates. The renderer grants the project ceiling for S3 in same-account
 `wl11-finance-app-*` buckets, logs under `/aws/lambda/wl11-finance-app-*`, Data API on
 same-account `wl11-finance-app-*` clusters and reads of `wl11-finance-app-*` secrets.
-Tag CloudFront distributions used for invalidations and KMS keys used for
-S3 or Secrets Manager decrypt with `apm-project=finance-app`. The ceiling also
+Tag CloudFront distributions used for invalidations and customer-managed KMS
+keys used for S3 or Secrets Manager decrypt with `apm-project=finance-app`.
+The AWS-managed `aws/secretsmanager` key can decrypt only through Secrets
+Manager, and only when KMS's `SecretARN` encryption context names a same-account
+secret under the project prefix. The ceiling also
 uses the prefix format `wl<project-name-length>-<project>-` to separate
 projects with overlapping names. The execution role's policies should still
 name only the resources it actually needs.
