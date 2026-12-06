@@ -288,7 +288,7 @@ def api_deny(api_ref="Api"):
         {"Fn::Sub": f"arn:aws:apigateway:*::/apis/${{{api_ref}}}/*"}]}
 
 
-def workload_boundary(account, project):
+def workload_boundary(account, project, vpc_arn=None):
     """Owner-managed ceiling on application roles. Explicit denies also cover session grants
     made directly by resource policies, which can bypass a boundary's implicit denies."""
     if not re.fullmatch(r"[0-9]{12}", account) or not PROJECT_RE.fullmatch(project):
@@ -298,47 +298,69 @@ def workload_boundary(account, project):
     bucket = f"arn:aws:s3:::{prefix}*"
     same_account = {"StringEquals": {"aws:ResourceAccount": account}}
     project_tag = {"StringEquals": {"aws:ResourceTag/apm-project": project}}
-    eni = ["ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets",
-           "ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]
     scoped = [
-        ("Logs", ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+        (["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
          f"arn:aws:logs:*:{account}:log-group:/aws/lambda/{prefix}*", {}),
-        ("S3", ["s3:GetBucketLocation", "s3:ListBucket", "s3:ListBucketMultipartUploads", "s3:GetObject",
+        (["s3:GetBucketLocation", "s3:ListBucket", "s3:ListBucketMultipartUploads", "s3:GetObject",
                 "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload",
                 "s3:ListMultipartUploadParts"], bucket, same_account),
-        ("Database", ["rds-data:ExecuteStatement", "rds-data:BatchExecuteStatement", "rds-data:BeginTransaction",
+        (["rds-data:ExecuteStatement", "rds-data:BatchExecuteStatement", "rds-data:BeginTransaction",
                       "rds-data:CommitTransaction", "rds-data:RollbackTransaction"],
          f"arn:aws:rds:*:{account}:cluster:{prefix}*", {}),
-        ("Secrets", ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
+        (["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
          f"arn:aws:secretsmanager:*:{account}:secret:{prefix}*", {}),
-        ("KeyDecrypt", ["kms:Decrypt"], f"arn:aws:kms:*:{account}:key/*",
+        (["kms:Decrypt"], f"arn:aws:kms:*:{account}:key/*",
          {**project_tag,
           "StringLike": {"kms:ViaService": ["s3.*.amazonaws.com", "secretsmanager.*.amazonaws.com"]}}),
-        ("Invalidations", ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"],
+        (["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"],
          f"arn:aws:cloudfront::{account}:distribution/*", project_tag),
-        ("VpcLambdaEnis", eni, "*", {}),
     ]
+    network = _workload_network(account, vpc_arn) if vpc_arn else []
+    actions = {a for group, _, _ in scoped for a in group}
+    actions.update(a for s in network if s["Effect"] == "Allow" for a in s["Action"])
     statements = [
-        {"Sid": "DenyOutsideWorkloadActions", "Effect": "Deny", "Resource": "*",
-         "NotAction": [a for _, actions, _, _ in scoped for a in actions]},
-        {"Sid": "DenyApmInfrastructure", "Effect": "Deny", "Action": "*", "Resource": apm_resources(account)},
+        {"Effect": "Deny", "Resource": "*", "NotAction": sorted(actions)},
+        # The action ceiling above already denies access to APM's other services.
+        {"Effect": "Deny", "Action": "*",
+         "Resource": ["arn:aws:s3:::apm-*", f"arn:aws:logs:*:{account}:log-group:/aws/lambda/apm*"]},
         {"Sid": "DenyApmTaggedResources", "Effect": "Deny", "Action": "*", "Resource": "*",
          "Condition": {"StringEquals": {"aws:ResourceTag/managed-by": "apm"}}},
-        # Lambda uses the role to manage ENIs outside the execution environment. Function code
-        # receives credentials with this context key and cannot make the same EC2 calls.
-        {"Sid": "DenyEnisFromFunctionCode", "Effect": "Deny", "Action": eni, "Resource": "*",
-         "Condition": {"Null": {"lambda:SourceFunctionArn": "false"}}},
     ]
-    for sid, actions, resource, condition in scoped:
-        statements.append({"Sid": sid, "Effect": "Allow", "Action": actions, "Resource": resource,
+    for actions, resource, condition in scoped:
+        statements.append({"Effect": "Allow", "Action": actions, "Resource": resource,
                            **({"Condition": condition} if condition else {})})
-        if resource != "*":
-            statements.append({"Effect": "Deny", "Action": actions, "NotResource": resource})
+        statements.append({"Effect": "Deny", "Action": actions, "NotResource": resource})
         # Each requirement is independently mandatory, including when the key is missing.
         for op, terms in condition.items():
             statements.append({"Effect": "Deny", "Action": actions, "Resource": resource,
                                "Condition": {op.replace("String", "StringNot", 1): terms}})
-    return doc(*statements)
+    return doc(*statements, *network)
+
+
+def _workload_network(account, vpc_arn):
+    arn = _arn(vpc_arn)
+    if (not vpc_arn.startswith("arn:aws:ec2:") or not arn or arn[2] != account
+            or len(arn[1]) > 20 or not REGION_RE.fullmatch(arn[1])
+            or not re.fullmatch(r"vpc/vpc-(?:[0-9a-f]{8}|[0-9a-f]{17})", arn[3])):
+        raise ValueError("supply the exact ARN of a dedicated project VPC in this AWS account")
+    root = f"arn:aws:ec2:{arn[1]}:{account}:"
+    create = ["ec2:CreateNetworkInterface"]
+    maintain = ["ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]
+    read = ["ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets"]
+    in_vpc = {"ArnEquals": {"ec2:Vpc": vpc_arn}}
+    # Create authorizes the new interface and the target subnet separately. ec2:Vpc is available
+    # for the subnet and security group, but not for the new interface itself.
+    return [
+        {"Effect": "Allow", "Action": create, "Resource": root + "network-interface/*"},
+        {"Effect": "Allow", "Action": create, "Resource": [root + "subnet/*", root + "security-group/*"],
+         "Condition": in_vpc},
+        {"Effect": "Allow", "Action": maintain, "Resource": root + "network-interface/*", "Condition": in_vpc},
+        {"Effect": "Allow", "Action": read, "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": arn[1]}}},
+        # Lambda's internal provisioning calls don't include this key. Function code cannot use
+        # these EC2 permissions, even when running in the dedicated VPC.
+        {"Effect": "Deny", "Action": create + maintain + read, "Resource": "*",
+         "Condition": {"Null": {"lambda:SourceFunctionArn": "false"}}},
+    ]
 
 
 def broker_policy(account, names=None):

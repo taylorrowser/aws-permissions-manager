@@ -206,11 +206,12 @@ def main(argv=None):
     s = sub.add_parser("workload-boundary", help="render a project's workload permissions boundary; no AWS calls")
     s.add_argument("--project", required=True)
     s.add_argument("--account", required=True)
+    s.add_argument("--vpc-arn", help="optional ARN of a dedicated project VPC for Lambda ENI operations")
     a = p.parse_args(argv)
 
     if a.cmd == "workload-boundary":
         try:
-            print(json.dumps(policy.workload_boundary(a.account, a.project), indent=2))
+            print(json.dumps(policy.workload_boundary(a.account, a.project, a.vpc_arn), indent=2))
         except ValueError as e:
             p.error(str(e))
         return 0

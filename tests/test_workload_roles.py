@@ -208,8 +208,31 @@ def test_workload_boundary_caps_identity_and_resource_policy_grants():
     assert evaluate(doc, "kms:Decrypt", key, **{"aws:ResourceTag/apm-project": PROJECT}) == "Deny"
     assert evaluate(doc, "kms:Decrypt", key, **{"aws:ResourceTag/apm-project": PROJECT,
                                                "kms:ViaService": "secretsmanager.us-east-1.amazonaws.com"}) == "Allow"
-    assert evaluate(doc, "ec2:CreateNetworkInterface", "*") == "Allow"
-    assert evaluate(doc, "ec2:CreateNetworkInterface", "*", **{"lambda:SourceFunctionArn": "function"}) == "Deny"
+    assert evaluate(doc, "ec2:CreateNetworkInterface", "*") == "Deny"
+
+
+def test_vpc_opt_in_confines_eni_mutations_even_for_directly_assumed_credentials():
+    root = f"arn:aws:ec2:us-east-1:{ACCOUNT}:"
+    vpc = root + "vpc/vpc-0123456789abcdef0"
+    other = root + "vpc/vpc-1123456789abcdef0"
+    doc = policy.workload_boundary(ACCOUNT, PROJECT, vpc)
+    longest_vpc = root.replace("us-east-1", "ap-southeast-2") + "vpc/vpc-0123456789abcdef0"
+    assert policy.size(policy.workload_boundary(ACCOUNT, "a" * 41, longest_vpc)) <= 6144
+    with pytest.raises(ValueError, match="exact ARN"):
+        policy.workload_boundary(ACCOUNT, PROJECT, root + "vpc/*")
+    eni = root + "network-interface/eni-example"
+    create = "ec2:CreateNetworkInterface"
+    # Create authorizes the new interface and the requested subnet separately.
+    assert evaluate(doc, create, eni) == "Allow"
+    for target in [root + "subnet/subnet-example", root + "security-group/sg-example"]:
+        assert evaluate(doc, create, target, **{"ec2:Vpc": vpc}) == "Allow"
+        assert evaluate(doc, create, target, **{"ec2:Vpc": other}) != "Allow"
+        assert evaluate(doc, create, target) != "Allow"
+    for action in ["ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]:
+        assert evaluate(doc, action, eni, **{"ec2:Vpc": vpc}) == "Allow"
+        assert evaluate(doc, action, eni, **{"ec2:Vpc": other}) != "Allow"
+        assert evaluate(doc, action, eni) != "Allow"
+        assert evaluate(doc, action, eni, **{"ec2:Vpc": vpc, "lambda:SourceFunctionArn": "function"}) == "Deny"
 
 
 def test_cli_preserves_conditions_over_http():

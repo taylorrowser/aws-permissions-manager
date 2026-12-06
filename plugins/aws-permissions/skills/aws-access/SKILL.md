@@ -66,6 +66,8 @@ using the APM profile and omit `--role-arn`. If the template uses `BucketDeploym
 use a staging bucket prefixed `wl<project-name-length>-<project>-` so the
 publisher can read its assets (for example `wl11-finance-app-assets`). See the [owner setup and complete finance request
 example](https://github.com/taylorrowser/aws-permissions-manager/blob/main/docs/workload-roles.md).
+For a VPC Lambda, the owner must include the dedicated project VPC's ARN when
+rendering the workload boundary.
 
 ## Cleaning up a project
 

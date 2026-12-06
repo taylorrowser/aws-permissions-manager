@@ -40,9 +40,15 @@ same-account `wl11-finance-app-*` clusters and reads of `wl11-finance-app-*` sec
 Tag CloudFront distributions used for invalidations and KMS keys used for
 S3 or Secrets Manager decrypt with `apm-project=finance-app`. The ceiling also
 uses the prefix format `wl<project-name-length>-<project>-` to separate
-projects with overlapping names. It allows Lambda's VPC ENI operations and explicitly denies these operations from
-function code. The execution role's policies should still name only the
-resources it actually needs.
+projects with overlapping names. The execution role's policies should still
+name only the resources it actually needs.
+
+For a VPC Lambda, render the boundary with `--vpc-arn <project-vpc-arn>`.
+Use a dedicated project VPC, since the boundary allows ENI operations
+throughout that VPC. Function code cannot use the ENI permissions. The default
+boundary has no EC2 access. If the stack also creates the VPC, provision it
+before enabling the VPC Lambda so the owner can add the exact ARN to the
+boundary policy.
 
 If the dashboard reports a legacy PassRole grant, revoke the old grant first
 and wait for it to disappear from the project. If needed, replace it with a
