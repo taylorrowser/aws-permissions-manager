@@ -446,11 +446,13 @@ def _scope_notes(actions, resources):
     return notes
 
 
-def _durations(name, selected, suggested=None, form="", ident=""):
+def _durations(name, selected, suggested=None, form="", ident="", limit_chars=None):
     """A duration picker (policy.DURATIONS). form: the id of the form it submits with."""
     opts = "".join(f'<option value="{h}"{" selected" if h == selected else ""}>{e(label)}'
                    f'{" (suggested)" if h == suggested else ""}</option>' for h, label in policy.DURATIONS.items())
     attrs = (f' form="{e(form)}"' if form else "") + (f' id="{e(ident)}"' if ident else "")
+    if limit_chars is not None:
+        attrs += f' data-limit-chars="{limit_chars}"'
     return f'<select name="{e(name)}"{attrs}>{opts}</select>'
 
 
@@ -461,9 +463,26 @@ def _grant_card(g, form="", project="", back="/", note=None):
     note: the AI reviewer's note on this grant, if it left one."""
     actions, resources = g["actions"], g["resources"]
     notes = _scope_notes(actions, resources)
+    heading = plain(actions, resources)
+    if condition := g.get("condition"):
+        values = condition.get("ArnEquals", {})
+        path = resources[0].split(":role", 1)[-1]
+        if any(a.lower() == "iam:createrole" for a in actions):
+            heading = f"Create app roles under {path}"
+        elif any(a.lower() == "iam:passrole" for a in actions):
+            heading = f"Pass app roles under {path}"
+        else:
+            heading = f"Manage app roles under {path}"
+        if arn := values.get("iam:PermissionsBoundary"):
+            notes.append(f"Required boundary <code>{e(arn)}</code>.")
+        if arns := values.get("iam:PolicyARN"):
+            notes.append("Allowed managed policies " + _and([f"<code>{e(a)}</code>" for a in _list(arns)]) + ".")
+        if services := condition.get("StringEquals", {}).get("iam:PassedToService"):
+            notes.append("Can pass only to " + _and([f"<code>{e(s)}</code>" for s in _list(services)]) + ".")
     if form:
         suggested, name = g["suggested_hours"], "hours-%d" % g["n"]
-        lasts = f'<label class=lasts>For {_durations(name, suggested or 0, suggested, form, f"{form}-{name}")}</label>'
+        picker = _durations(name, suggested or 0, suggested, form, f"{form}-{name}", policy.time_limit_chars(g))
+        lasts = f'<label class=lasts>For {picker}</label>'
     elif g["ended"] == "revoked":
         lasts = '<p class=lasts>Revoked</p>'
     elif g["expires_at"]:
@@ -474,7 +493,7 @@ def _grant_card(g, form="", project="", back="/", note=None):
         lasts += f'<div class=controls>{_extend(project, g["sid"], back)}' + _form(
             {"op": "revoke", "project": project, "sid": g["sid"]}, "Revoke early" if g["expires_at"] else "Revoke",
             "danger small", f"Revoke this grant from {project}? Agents lose it within minutes.", back) + "</div>"
-    return (f'<section class=grant><p class=grant-head><span class=plain>{e(plain(actions, resources))}</span>'
+    return (f'<section class=grant><p class=grant-head><span class=plain>{e(heading)}</span>'
             f'{_level_label(risk(actions, resources)[0])}</p>'
             + ('<ul class=notes>' + "".join(f"<li>{n}</li>" for n in notes) + "</ul>" if notes else "")
             + f'<ul class=codes>{_codes(actions)}</ul><ul class=codes>{_codes(resources)}</ul>{_ai_note(note)}{lasts}</section>')
@@ -549,7 +568,7 @@ def request_pane(app, r, projects, error=""):
     if r.get("replaces"):
         out.append(_replaces(r, held, pending))
     shown = policy.live_grants(r) if approved else grants  # what IAM holds, once approved
-    stmts = [policy.statement(g["sid"], g["actions"], g["resources"], g["expires_at"]) for g in shown]
+    stmts = [policy.grant_statement(g) for g in shown]
     out.append(f'<details class=more id="details-{rid}"><summary>Details</summary><dl class=meta>'
                f'<dt>From</dt><dd>{e(r.get("requester") or "unknown")}</dd><dt>Asked</dt><dd>{_time(r["created_at"])}</dd>'
                f'<dt>Role</dt><dd><code>{e(policy.role_name(project))}</code></dd></dl>'
@@ -560,7 +579,9 @@ def request_pane(app, r, projects, error=""):
     out.append("</div>")
     if pending:
         level = worst_risk(grants)
-        wild = ", ".join(a for g in grants for a in g["actions"] if "*" in a) or "every resource"
+        wild = ", ".join(a for g in grants for a in g["actions"] if "*" in a)
+        if not wild:
+            wild = "workload role changes" if any(g.get("condition") for g in grants) else "every resource"
         confirm = f"Approve {LABELS[level].lower()} ({wild}) for {project}?" if level in ("full", "broad") else ""
         back = f"/requests/{rid}"
         # The same size check as at approval. With every grant permanent it's as small as it gets;
@@ -571,7 +592,7 @@ def request_pane(app, r, projects, error=""):
         if too_big:
             out.append(_too_big(r, too_big, error, back))
             return "".join(out) + "</section>"
-        timed = smallest + policy.CONDITION_CHARS * sum(1 for g in grants if g["suggested_hours"])
+        timed = smallest + sum(policy.time_limit_chars(g) for g in grants if g["suggested_hours"])
         over = policy.size_message(project, timed)
         approve = _form({"op": "approve", "id": rid, "digest": r["digest"]}, "Approve", "approve", confirm, back,
                         form_id=f"approve-{rid}")
@@ -838,7 +859,7 @@ def projects_page(app, owner, msg=""):
         # A flagged approval IAM never received (its write failed) still blocks credentials: list it
         # too, so it can be revoked.
         held = {s.get("Sid", "") for s in statements}
-        shown = statements + [policy.statement(g["sid"], g["actions"], g["resources"], g["expires_at"])
+        shown = statements + [policy.grant_statement(g)
                               for r in store.approved(project)
                               for g in policy.live_grants(r) if g["sid"] in flagged and g["sid"] not in held]
         backing = {s.get("Sid", ""): _backing(store, s) for s in shown}

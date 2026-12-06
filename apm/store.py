@@ -79,15 +79,19 @@ class Store:
 
     # ---------- requests ----------
 
-    def add(self, project, actions, resources, reason, requester="", suggested_hours=None, grants=None, replaces=None):
+    def add(self, project, actions, resources, reason, requester="", suggested_hours=None, grants=None, replaces=None,
+            condition=None):
         """grants: for a request with several grants (2-9), [{"actions", "resources", "suggested_hours"
         (optional)}]. Each is stored with its number n, its end and whether it ended; the request's
         own actions and resources are then their union, for listing. replaces: Sids of approved grants
         of the project that approving this request revokes."""
         extra = {"suggested_hours": suggested_hours} if suggested_hours is not None else {}
+        if condition is not None:
+            extra["condition"] = condition
         if grants:
             extra = {"grants": [{"n": n, "actions": g["actions"], "resources": g["resources"], "expires_at": 0,
-                                 "ended": "", **({"suggested_hours": g["suggested_hours"]}
+                                 "ended": "", **({"condition": g["condition"]} if "condition" in g else {}),
+                                 **({"suggested_hours": g["suggested_hours"]}
                                                  if g.get("suggested_hours") is not None else {})}
                                 for n, g in enumerate(grants, 1)]}
             actions = sorted({a for g in grants for a in g["actions"]})
@@ -347,7 +351,10 @@ def digest(r):
     """Fingerprint of what the owner sees, so a request edited after the page loaded can't be approved."""
     parts = [r["id"], r["project"], r["actions"], r["resources"], r["reason"]]
     if r.get("grants"):  # which grant asks for what
-        parts.append([[g["n"], g["actions"], g["resources"]] for g in r["grants"]])
+        parts.append([[g["n"], g["actions"], g["resources"], *([g["condition"]] if "condition" in g else [])]
+                      for g in r["grants"]])
+    if "condition" in r:
+        parts.append(r["condition"])
     if r.get("replaces"):  # which grants approving it revokes
         parts.append(r["replaces"])
     body = json.dumps(parts)

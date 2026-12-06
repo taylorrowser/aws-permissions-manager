@@ -366,6 +366,11 @@ class App:
                 ids, detail = [r["id"]] + [after["id"] for _, after in changes], f"replaces {gone}" if gone else ""
                 if problem:  # the size check comes first, before anything changes
                     self.iam_change("approve", project, actor, lambda: _refuse(problem), ids, detail)
+                if any(g.get("condition") for g in grants):
+                    self.broker.check_workload_boundary(project)
+                    if (self.broker.legacy_pass_roles(project, after) or
+                            self.broker.legacy_pass_roles(project, self.broker.grants(project))):
+                        raise BrokerError("revoke the project's legacy PassRole grants before enabling workload roles")
                 saved = []
                 try:  # then the grants it replaces are revoked, then it's approved
                     for change in changes:
@@ -886,7 +891,7 @@ class App:
         """One request, one reason: either the flat actions/resources/suggested_hours, or grants: [{actions,
         resources, suggested_hours}] with 1-9 entries, one per resource set. Not both. replaces: Sids of
         the project's approved grants (Req22, Req52g3) that this request supersedes."""
-        flat = [k for k in ("actions", "resources", "suggested_hours") if body.get(k) is not None]
+        flat = [k for k in ("actions", "resources", "suggested_hours", "condition") if body.get(k) is not None]
         if body.get("grants") is not None:
             asked = body["grants"]
             if flat:
@@ -901,7 +906,8 @@ class App:
             where = f"grant {i}: " if len(asked) > 1 else ""
             try:
                 project, actions, resources, reason = policy.validate_request(
-                    project, _strs(g.get("actions")), _strs(g.get("resources")), reason)
+                    project, _strs(g.get("actions")), _strs(g.get("resources")), reason,
+                    condition=g.get("condition"), account=self.broker.account)
             except ValueError as e:
                 raise ApiError(400, where + str(e))
             suggested = g.get("suggested_hours")
@@ -910,7 +916,8 @@ class App:
                     suggested = policy.duration(suggested)
                 except ValueError as e:
                     raise ApiError(400, f"{where}suggested_hours: {e}")
-            grants.append({"actions": actions, "resources": resources, "suggested_hours": suggested})
+            grants.append({"actions": actions, "resources": resources, "suggested_hours": suggested,
+                           **({"condition": g["condition"]} if g.get("condition") is not None else {})})
         if len(reason) > 1000:
             raise ApiError(400, "reason is too long (max 1000 characters)")
         replaces = body.get("replaces") or []
@@ -935,7 +942,7 @@ class App:
         else:
             g = grants[0]
             rid = self.store.add(project, g["actions"], g["resources"], reason, key["name"], g["suggested_hours"],
-                                 replaces=replaces)
+                                 replaces=replaces, condition=g.get("condition"))
             what = _plural(len(g["actions"]), "action")
         self.notify_safely({"title": f"Permission request #{rid}", "body": f"{project}: {what} to review",
                             "url": f"/requests/{rid}", "tag": f"req-{rid}"})
@@ -1038,6 +1045,8 @@ class App:
                 statements.append({"grant": sid, "actions": _list(s.get("Action", [])),
                                    "resources": _list(s.get("Resource", [])),
                                    "reason": req["reason"] if req else "", "expires": policy.expiry(s)})
+                if condition := {k: v for k, v in s.get("Condition", {}).items() if k != "DateLessThan"}:
+                    statements[-1]["condition"] = condition
             item = {"project": project, "grants": statements}
             if all(_matches(t, item) for t in terms):
                 out.append(item)
@@ -1102,12 +1111,13 @@ def _request_ids(sids):
 def _public(r):
     keep = ("id", "project", "actions", "resources", "reason", "status", "note", "requester", "created_at", "decided_at",
             "suggested_hours", "expires_at")
-    out = {k: r.get(k) for k in keep}
+    out = {**{k: r.get(k) for k in keep}, **policy.grant_condition(r)}
     if r.get("replaces"):
         out["replaces"] = r["replaces"]
     if r.get("grants"):  # several grants: actions and resources above are their union
-        out["grants"] = [{k: g[k] for k in ("n", "sid", "actions", "resources", "suggested_hours", "expires_at", "ended")}
-                         for g in policy.grants_of(r)]
+        out["grants"] = [
+            {**{k: g[k] for k in ("n", "sid", "actions", "resources", "suggested_hours", "expires_at", "ended")},
+             **policy.grant_condition(g)} for g in policy.grants_of(r)]
     return out
 
 

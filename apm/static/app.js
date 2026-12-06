@@ -178,8 +178,8 @@ function keyCommand(e, typing) {
 
 // The size check on the card (pages.request_pane): the grants policy with every grant permanent is
 // `size` characters, and each time-limited grant adds `perLimit`. Returns the warning to show, or "".
-function overLimit(size, perLimit, limit, policyName, hours) {
-  const total = size + perLimit * hours.filter((h) => h !== "0").length;
+function overLimit(size, perLimit, limit, policyName, hours, costs = []) {
+  const total = hours.reduce((sum, h, i) => sum + (h === "0" ? 0 : costs[i] ?? perLimit), size);
   if (total <= limit) return "";
   const n = (x) => x.toLocaleString("en-US");
   return `Too big with these time limits: the inline policy ${policyName} would be ${n(total)} characters, ` +
@@ -571,8 +571,9 @@ if (typeof document !== "undefined") {
   function checkSize(form) {
     if (!form || !form.dataset.size) return;
     const d = form.dataset;
-    const hours = [...form.elements].filter((el) => el.tagName === "SELECT").map((el) => el.value);
-    const warning = overLimit(Number(d.size), Number(d.perLimit), Number(d.limit), d.policy, hours);
+    const pickers = [...form.elements].filter((el) => el.tagName === "SELECT");
+    const warning = overLimit(Number(d.size), Number(d.perLimit), Number(d.limit), d.policy,
+      pickers.map((el) => el.value), pickers.map((el) => el.dataset.limitChars && Number(el.dataset.limitChars)));
     // getAttribute: form.id would be the form's hidden "id" input.
     const slot = $(form.getAttribute("id").replace("approve-", "size-")), button = form.querySelector("button.approve");
     if (slot) { slot.textContent = warning; slot.hidden = !warning; }

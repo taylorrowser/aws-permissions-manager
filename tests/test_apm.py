@@ -40,6 +40,7 @@ class Missing(Exception):
 class FakeIAM:
     def __init__(self):
         self.roles, self.policies = {}, {}
+        self.managed_policies = set()
         # Access Advisor: every job reports `services` once `job_status` is COMPLETED.
         self.jobs, self.job_status, self.services, self.advisor_error = [], "COMPLETED", [], None
 
@@ -64,6 +65,16 @@ class FakeIAM:
 
     def create_role(self, **kw):
         self.roles[kw["RoleName"]] = kw
+
+    def tag_role(self, RoleName, Tags):
+        tags = {t["Key"]: t for t in self.roles[RoleName].get("Tags", [])}
+        tags.update((t["Key"], t) for t in Tags)
+        self.roles[RoleName]["Tags"] = list(tags.values())
+
+    def get_policy(self, PolicyArn):
+        if PolicyArn not in self.managed_policies:
+            raise Missing()
+        return {"Policy": {"Arn": PolicyArn}}
 
     def get_role_policy(self, RoleName, PolicyName):
         if (RoleName, PolicyName) not in self.policies:

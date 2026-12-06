@@ -34,7 +34,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 DEFAULT_URL = "https://apm.taylorrowser.com"
 HOME = Path(os.environ.get("APM_HOME", Path.home() / ".apm"))
 CLIENT_FILE = HOME / "client.json"
@@ -183,6 +183,8 @@ def request(project, actions, resources, reason, duration=None, grants=None, rep
         body = {"project": project, "reason": reason, "grants": [], **extra}
         for g in grants:
             item = {"actions": list(g.get("actions") or []), "resources": list(g.get("resources") or []) or ["*"]}
+            if "condition" in g:
+                item["condition"] = g["condition"]
             d = g.get("duration") or duration
             if d is not None:
                 item["suggested_hours"] = hours(d)
@@ -199,6 +201,12 @@ def request(project, actions, resources, reason, duration=None, grants=None, rep
 def parse_grant(text):
     """'s3:GetObject,s3:PutObject=arn:aws:s3:::b/*' -> {"actions": [...], "resources": [...]}. No
     '=...' means every resource."""
+    if text.lstrip().startswith("{"):
+        try:
+            item = json.loads(text)
+        except ValueError as e:
+            raise ApmError(f"invalid JSON grant: {e}") from e
+        return item
     acts, _, res = text.partition("=")
     actions = [a.strip() for a in acts.split(",") if a.strip()]
     if not actions:
@@ -388,7 +396,7 @@ def main(argv=None):
     s.add_argument("--action", "-a", action="append", default=[], help="IAM action, repeatable")
     s.add_argument("--resource", "-r", action="append", default=[], help="resource ARN, repeatable (default *)")
     s.add_argument("--grant", "-g", action="append", default=[], metavar="'A1,A2=ARN1,ARN2'",
-                   help="one grant: actions on resources; repeat for each resource set (instead of -a/-r)")
+                   help="one grant: actions on resources, or a JSON object including a workload condition; repeat")
     s.add_argument("--reason", required=True)
     s.add_argument("--for", dest="duration", metavar="DURATION",
                    help="how long you need it: 1h, 3h, 1d, 1w or permanent (the owner decides)")
@@ -567,8 +575,8 @@ TOOLS = [
     {"name": "request_permissions",
      "description": "Ask the owner to grant IAM permissions to a project; they approve or reject on their phone. "
                     "Request exactly what failed (from the AccessDenied message), with specific resource ARNs where "
-                    "possible. A new project name creates that project on approval. IAM changes, STS AssumeRole, "
-                    "Organizations, account, SSO and billing actions can never be granted; iam:Get*, iam:List* and "
+                    "possible. A new project name creates that project on approval. IAM writes require a conditioned "
+                    "workload grant. STS AssumeRole, Organizations, account, SSO and billing actions are blocked. iam:Get*, iam:List* and "
                     "iam:PassRole (for this deployment's agent roles) can. Run-as actions such as "
                     "lambda:UpdateFunctionCode on every resource, and CloudFormation stack writes on every stack, a "
                     "wildcard region or a stack with a stored service role, are refused: name the resources. Give either actions "
@@ -589,6 +597,8 @@ TOOLS = [
                     "items": {"type": "object", "required": ["actions"], "properties": {
                         "actions": {"type": "array", "items": {"type": "string"}},
                         "resources": {"type": "array", "items": {"type": "string"}},
+                        "condition": {"type": "object",
+                                      "description": "IAM condition for a workload role grant. See the aws-access skill."},
                         "duration": {"type": "string", "enum": ["1h", "3h", "1d", "1w", "permanent"]}}}},
          "replaces": {"type": "array", "items": {"type": "string"},
                       "description": "Grants of this project that the request supersedes, as list_projects names "
@@ -716,11 +726,12 @@ class McpServer:
 
     def tool_check_request(self, request_id, wait_seconds=0):
         r = wait(request_id, max(0, min(int(wait_seconds), 120)))
-        out = {k: r[k] for k in ("id", "project", "status", "actions", "resources", "note")}
+        out = {k: r[k] for k in ("id", "project", "status", "actions", "resources", "note", "condition") if k in r}
         if r.get("expires_at"):
             out["expires_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r["expires_at"]))
         if r.get("grants"):  # several: each ends (or was revoked) on its own
             out["grants"] = [{"grant": g["sid"], "actions": g["actions"], "resources": g["resources"],
+                              **({"condition": g["condition"]} if "condition" in g else {}),
                               **({"ended": g["ended"]} if g["ended"] else {}),
                               **({"expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(g["expires_at"]))}
                                  if g["expires_at"] else {})} for g in r["grants"]]
