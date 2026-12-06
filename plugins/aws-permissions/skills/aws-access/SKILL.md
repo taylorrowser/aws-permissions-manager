@@ -27,7 +27,7 @@ You never get admin AWS credentials. AWS access is organised into **projects**, 
    - **Actions that run as another role, on every resource:** `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`, `ecs:UpdateService`, `ecs:RunTask`, `codebuild:StartBuild`, `states:UpdateStateMachine`, `ssm:SendCommand`, `ec2-instance-connect:SendSSHPublicKey`. Name the specific functions, services, projects or instances instead.
    - **CloudFormation stack writes** (create, update, delete, change sets, rollbacks, refactors) on every stack, on a wildcard region, or on an existing stack that has a stored service role. Name the stacks and one region. A stack deployed with a stored role, such as CDK's default execution role, can't be changed through APM at all; tell the user.
    - **Resource ARNs with policy variables** (`${aws:username}`) or that aren't complete ARNs. Write the full ARN.
-5. **Some actions can never be granted:** IAM changes, `sts:AssumeRole`, Organizations, account, SSO/identity, billing and domain registration (`route53domains`). Reading IAM (`iam:Get*`, `iam:List*`) and passing a project's own role are fine. Stopping or changing CloudTrail logging, and anything belonging to AWS Permissions itself, is denied even if approved. Don't request them. Tell the user if a task needs them; for example, `cdk deploy` through CDK's bootstrap roles needs `sts:AssumeRole`, so it can't run here.
+5. **Some actions can never be granted:** `sts:AssumeRole`, Organizations, account, SSO/identity, billing and domain registration (`route53domains`). Reading IAM and passing a project's own agent role remain grantable. IAM writes require the workload role grant below. Stopping or changing CloudTrail logging and accessing APM infrastructure are blocked.
 6. **Actions that set a resource's own policy** (`s3:PutBucketPolicy`, `sqs:SetQueueAttributes`, `sns:SetTopicAttributes`, `kms:PutKeyPolicy`, `kms:CreateGrant`, `lambda:AddPermission`, `secretsmanager:PutResourcePolicy`, `ecr:SetRepositoryPolicy`, `logs:PutResourcePolicy`) can be granted, but the owner sees them flagged as able to give anyone anything on that resource. Ask for them only when the task needs them, and say in the reason what you're changing. Some also change ordinary settings, such as a queue's visibility timeout, and that's fine to request.
 7. **Give back what you no longer need.** `remove_permissions` (or `apm remove --project P --grant Req22 [-a ACTION] [-r ARN] --reason WHY`) drops actions or resources from one grant, or the whole grant if you name neither. It takes effect at once without approval, and the owner is told.
    - Name the grant and every action or ARN exactly as `list_projects` shows them. For a request with several grants, name the one (`Req52g3`), not `Req52`, when dropping parts of it.
@@ -35,6 +35,39 @@ You never get admin AWS credentials. AWS access is organised into **projects**, 
    - If it reports that IAM failed, part of it is already recorded: tell the user, and the owner re-applies decisions in Projects.
 
 If the tools say this machine isn't connected, call `connect`. It opens the owner's dashboard in the browser. Tell the user the code it returns so they can check it matches, then call `connect` with `wait_seconds: 120` until it reports connected. This only happens once per machine. Without the MCP tools, run `apm login`.
+
+## Deploying bounded Lambda roles with CDK
+
+Use `request_permissions` with `grants` containing these workload action sets. Each uses
+one resource ARN of the form `arn:aws:iam::<acct>:role/apm-workloads/<project>/<Prefix>-*`.
+For example, the finance-app stack `FinanceApp2` uses path `/apm-workloads/finance-app/`
+and role names starting with `FinanceApp2-`. Use the following `condition` field in
+each grant. APM provisions the agent's access after the owner creates and approves
+use of the boundary.
+
+| Actions | Condition |
+|---|---|
+| `iam:CreateRole`, `iam:PutRolePolicy`, `iam:UpdateAssumeRolePolicy` | `{"ArnEquals":{"iam:PermissionsBoundary":"arn:aws:iam::<acct>:policy/apm-workloads/<project>"}}` |
+| `iam:DeleteRole`, `iam:DeleteRolePolicy`, `iam:GetRole`, `iam:GetRolePolicy`, `iam:TagRole`, `iam:UntagRole`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies` | `{"StringEquals":{"aws:PrincipalTag/project":"<project>"}}` |
+| `iam:AttachRolePolicy`, `iam:DetachRolePolicy` (if used) | The same `ArnEquals` boundary condition plus `iam:PolicyARN` in that object. Choose from `arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole` and `arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole`. |
+| `iam:PassRole` | `{"StringEquals":{"iam:PassedToService":["lambda.amazonaws.com"]}}` |
+
+Give the exactly named stack `arn:aws:cloudformation:<region>:<acct>:stack/<Name>/*`
+its own grant for stack writes. Add separate grants for the template's deployment
+actions and for asset writes on the staging bucket. The CLI accepts workload
+grant objects as JSON arguments to `--grant`.
+
+Use `CliCredentialsStackSynthesizer({fileAssetsBucketName: ..., generateBootstrapVersionRule: false})`
+and pass `permissionsBoundary: PermissionsBoundary.fromArn(boundaryArn)` in the
+CDK v2 stack props. Set `path` and `roleName` on every IAM role, including generated
+roles (use an aspect on `iam.CfnRole` for those). Verify the role names, paths and
+boundaries in the synthesized template. Deploy with `cdk deploy --method direct`
+using the APM profile and omit `--role-arn`. If the template uses `BucketDeployment`,
+use a staging bucket prefixed `wl<project-name-length>-<project>-` so the
+publisher can read its assets (for example `wl11-finance-app-assets`). See the [owner setup and complete finance request
+example](https://github.com/taylorrowser/aws-permissions-manager/blob/main/docs/workload-roles.md).
+For a VPC Lambda, the owner must include the dedicated project VPC's ARN when
+rendering the workload boundary.
 
 ## Cleaning up a project
 

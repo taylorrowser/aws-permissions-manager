@@ -71,6 +71,7 @@ class Broker:
         """Make the role's grants exactly the given approved requests. Returns the document written,
         or None when no grants are left and the policy was deleted."""
         new = policy.grants_document(approved)
+        workload = any(g.get("condition") for r in approved for g in policy.live_grants(r))
         name = policy.role_name(project)
         with _lock:
             if not new["Statement"]:
@@ -84,7 +85,13 @@ class Broker:
             if problem:
                 raise BrokerError(f"{problem}; revoke or consolidate grants first")
             body = policy.dumps(new)
-            self._ensure_role(project)
+            role = self._ensure_role(project)
+            enabled = {"Key": "apm-workloads", "Value": "enabled"}
+            tagged = enabled in role.get("Tags", [])
+            if tagged or workload:
+                prior = self.grants(project) if not tagged else None
+                if self.legacy_pass_roles(project, new) or self.legacy_pass_roles(project, prior):
+                    raise BrokerError("revoke the project's legacy PassRole grants before enabling workload roles")
             try:
                 self.iam.put_role_policy(RoleName=name, PolicyName=policy.GRANTS_POLICY, PolicyDocument=body)
             except Exception as e:
@@ -92,7 +99,32 @@ class Broker:
                 if code in IAM_REFUSALS:  # IAM said no, so nothing was written
                     raise BrokerError(f"IAM refused the policy for {name} ({code}): {e}") from e
                 raise
+            # Old PassRole statements may use Resource: "*". Keep the boundary closed for existing
+            # roles until both the current policy and the new policy are clear of those statements.
+            if workload and not tagged:
+                self.iam.tag_role(RoleName=name, Tags=[enabled])
             return new
+
+    def legacy_pass_roles(self, project, document):
+        for s in (document or policy.doc())["Statement"]:
+            actions, resources = _strings(s.get("Action", [])), _strings(s.get("Resource", []))
+            if not policy.legacy_pass_role(actions, resources, self.account):
+                continue
+            condition = {k: v for k, v in s.get("Condition", {}).items() if k != "DateLessThan"}
+            try:
+                policy.validate_workload_grant(project, actions, resources, condition, self.account)
+            except ValueError:
+                return True
+        return False
+
+    def check_workload_boundary(self, project):
+        arn = policy.workload_boundary_arn(self.account, project)
+        try:
+            self.iam.get_policy(PolicyArn=arn)
+        except Exception as e:
+            if _is_missing(e):
+                raise BrokerError(f"the owner must create the workload permissions boundary {arn} before approval") from e
+            raise
 
     def remove_project(self, project):
         """Delete every inline policy, then the role. Succeeds only once the role is gone."""
@@ -119,10 +151,18 @@ class Broker:
     def in_sync(self, project, approved):
         """Whether IAM currently grants exactly the approved requests: the same actions and resources
         (a narrowed grant), each until when it was approved (or extended) to (for the dashboard)."""
-        def ends(d):
+        def scope(d):
             return sorted((s.get("Sid", ""), sorted(_strings(s.get("Action", []))), sorted(_strings(s.get("Resource", []))),
-                           policy.expiry(s)) for s in d["Statement"])
-        return ends(self.grants(project) or policy.doc()) == ends(policy.grants_document(approved))
+                           policy.dumps({op: {k: sorted(_strings(v)) for k, v in sorted(terms.items())}
+                                         for op, terms in sorted(s.get("Condition", {}).items())}))
+                          for s in d["Statement"])
+        live, expected = self.grants(project) or policy.doc(), policy.grants_document(approved)
+        if scope(live) != scope(expected):
+            return False
+        if any(g.get("condition") for r in approved for g in policy.live_grants(r)):
+            return {"Key": "apm-workloads", "Value": "enabled"} in self.iam.get_role(
+                RoleName=policy.role_name(project))["Role"].get("Tags", [])
+        return True
 
     def _all_policy_names(self, role):
         names, kw = [], {}
@@ -174,8 +214,7 @@ class Broker:
     def _ensure_role(self, project):
         name = policy.role_name(project)
         try:
-            self.iam.get_role(RoleName=name)
-            return
+            return self.iam.get_role(RoleName=name)["Role"]
         except Exception as e:
             if not _is_missing(e):
                 raise
@@ -185,6 +224,7 @@ class Broker:
             PermissionsBoundary=policy.boundary_arn(self.account), MaxSessionDuration=3600,
             Description=f"apm agent role for project {project}",
             Tags=[{"Key": "managed-by", "Value": "apm"}, {"Key": "project", "Value": project}])
+        return {}
 
 
 def _strings(v):

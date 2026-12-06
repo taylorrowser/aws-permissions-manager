@@ -110,6 +110,15 @@ class ProdCompatibility(unittest.TestCase):
             {"Sid": "AuditAgentRoleUsage", "Effect": "Allow", "Action": "iam:GenerateServiceLastAccessedDetails",
              "Resource": f"arn:aws:iam::{ACCOUNT}:role/agents/*"},
             {"Sid": "ReadUsageReports", "Effect": "Allow", "Action": "iam:GetServiceLastAccessedDetails", "Resource": "*"}]
+        # Workload roles add allowances only for enabled projects, two explicit denies and one broker read.
+        workload_sids = {"ManageBoundedWorkloads", "ManageWorkloadPolicies", "ManageWorkloadLifecycle",
+                         "PassWorkloadsToLambda", "KeepWorkloadsInProjectPath", "NeverChangeRoleBoundary"}
+        additions = [s for s in policy.boundary(ACCOUNT, policy.Names("prod"))["Statement"] if s["Sid"] in workload_sids]
+        self.assertEqual({s["Sid"] for s in additions}, workload_sids)
+        statements[3:3] = additions
+        at = next(i for i, st in enumerate(broker) if st["Sid"] == "CheckStackRoles") + 1
+        broker.insert(at, {"Sid": "CheckWorkloadBoundary", "Effect": "Allow", "Action": "iam:GetPolicy",
+                           "Resource": f"arn:aws:iam::{ACCOUNT}:policy/apm-workloads/*"})
         self.assertEqual(json.loads(json.dumps(deploy.template(*PROD_ARGS))), expected)
         self.assertEqual(json.loads(json.dumps(deploy.template(*PROD_ARGS, stage="prod"))), expected)
 

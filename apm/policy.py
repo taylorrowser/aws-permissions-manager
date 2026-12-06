@@ -68,6 +68,10 @@ class Names:
         return "apm-" if self.is_prod else f"apm-{self.stage}_"
 
     @property
+    def workload_path(self):
+        return "/apm-workloads/" if self.is_prod else f"/apm-workloads-{self.stage}/"
+
+    @property
     def boundary_name(self):
         return "apm-agent-boundary" if self.is_prod else f"apm-{self.stage}_agent-boundary"
 
@@ -155,6 +159,17 @@ RESOURCE_POLICY_ACTIONS = [
 ]
 # Exceptions the boundary allows back in.
 IAM_ALLOWED = ["iam:Get*", "iam:List*", "iam:PassRole"]
+WORKLOAD_SERVICES = ("lambda.amazonaws.com",)
+WORKLOAD_MANAGED_POLICIES = (
+    "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+    "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole",
+)
+WORKLOAD_BOUND_ROLE_ACTIONS = ["iam:CreateRole", "iam:PutRolePolicy", "iam:UpdateAssumeRolePolicy"]
+WORKLOAD_MANAGED_ACTIONS = ["iam:AttachRolePolicy", "iam:DetachRolePolicy"]
+WORKLOAD_LIFECYCLE_ACTIONS = [
+    "iam:DeleteRole", "iam:DeleteRolePolicy", "iam:GetRole", "iam:GetRolePolicy", "iam:TagRole", "iam:UntagRole",
+    "iam:ListRolePolicies", "iam:ListAttachedRolePolicies",
+]
 # Actions that make some other role run code or commands: on every resource, they would let an
 # agent act as any function's, service's, project's or instance's role. Refused on "*".
 RUN_AS_ACTIONS = [
@@ -189,6 +204,14 @@ def boundary_arn(account, names=None):
     return f"arn:aws:iam::{account}:policy/{(names or NAMES).boundary_name}"
 
 
+def workload_boundary_arn(account, project, names=None):
+    return f"arn:aws:iam::{account}:policy{(names or NAMES).workload_path}{project}"
+
+
+def workload_roles_arn(account, project, names=None):
+    return f"arn:aws:iam::{account}:role{(names or NAMES).workload_path}{project}/"
+
+
 def broker_role_arn(account, names=None):
     n = names or NAMES
     return f"arn:aws:iam::{account}:role{n.broker_role_path}{n.broker_role}"
@@ -215,11 +238,27 @@ def apm_resources(account):
 
 def boundary(account, names=None):
     """Permissions boundary on every agent role: the most an agent role can ever do."""
+    roles = workload_roles_arn(account, "${aws:PrincipalTag/project}", names) + "*"
+    workload_boundary = workload_boundary_arn(account, "${aws:PrincipalTag/project}", names)
+    enabled = {"aws:PrincipalTag/apm-workloads": "enabled"}
     return doc(
         {"Sid": "AllowNonAdminServices", "Effect": "Allow", "NotAction": BLOCKED_ACTIONS, "Resource": "*"},
         {"Sid": "AllowIamRead", "Effect": "Allow", "Action": ["iam:Get*", "iam:List*"], "Resource": "*"},
         {"Sid": "AllowPassAgentRoles", "Effect": "Allow", "Action": "iam:PassRole",
          "Resource": agent_roles_arn(account, names)},
+        {"Sid": "ManageBoundedWorkloads", "Effect": "Allow", "Action": WORKLOAD_BOUND_ROLE_ACTIONS,
+         "Resource": roles, "Condition": {"StringEquals": {**enabled, "iam:PermissionsBoundary": workload_boundary}}},
+        {"Sid": "ManageWorkloadPolicies", "Effect": "Allow", "Action": WORKLOAD_MANAGED_ACTIONS,
+         "Resource": roles, "Condition": {"StringEquals": {**enabled, "iam:PermissionsBoundary": workload_boundary},
+                                          "ArnEquals": {"iam:PolicyARN": list(WORKLOAD_MANAGED_POLICIES)}}},
+        {"Sid": "ManageWorkloadLifecycle", "Effect": "Allow", "Action": WORKLOAD_LIFECYCLE_ACTIONS,
+         "Resource": roles, "Condition": {"StringEquals": enabled}},
+        {"Sid": "PassWorkloadsToLambda", "Effect": "Allow", "Action": "iam:PassRole",
+         "Resource": roles, "Condition": {"StringEquals": {**enabled, "iam:PassedToService": list(WORKLOAD_SERVICES)}}},
+        {"Sid": "KeepWorkloadsInProjectPath", "Effect": "Deny", "Action": "iam:*",
+         "Resource": workload_roles_arn(account, "*", names) + "*/*"},
+        {"Sid": "NeverChangeRoleBoundary", "Effect": "Deny", "Resource": "*",
+         "Action": ["iam:DeleteRolePermissionsBoundary", "iam:PutRolePermissionsBoundary"]},
         # Whatever is approved, agents can't touch apm itself.
         {"Sid": "DenyApmInfrastructure", "Effect": "Deny", "Action": "*", "Resource": apm_resources(account)},
         # The CloudFormation stack tags everything it creates (certificate, API, ...) managed-by=apm.
@@ -249,6 +288,81 @@ def api_deny(api_ref="Api"):
         {"Fn::Sub": f"arn:aws:apigateway:*::/apis/${{{api_ref}}}/*"}]}
 
 
+def workload_boundary(account, project, vpc_arn=None):
+    """Owner-managed ceiling on application roles. Explicit denies also cover session grants
+    made directly by resource policies, which can bypass a boundary's implicit denies."""
+    if not re.fullmatch(r"[0-9]{12}", account) or not PROJECT_RE.fullmatch(project):
+        raise ValueError("supply a 12-digit AWS account and a valid APM project")
+    # Length before the project keeps even overlapping names (orders, orders-test) disjoint.
+    prefix = f"wl{len(project)}-{project}-"
+    bucket = f"arn:aws:s3:::{prefix}*"
+    same_account = {"StringEquals": {"aws:ResourceAccount": account}}
+    project_tag = {"StringEquals": {"aws:ResourceTag/apm-project": project}}
+    scoped = [
+        (["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+         f"arn:aws:logs:*:{account}:log-group:/aws/lambda/{prefix}*", {}),
+        (["s3:GetBucketLocation", "s3:ListBucket", "s3:ListBucketMultipartUploads", "s3:GetObject",
+                "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload",
+                "s3:ListMultipartUploadParts"], bucket, same_account),
+        (["rds-data:ExecuteStatement", "rds-data:BatchExecuteStatement", "rds-data:BeginTransaction",
+                      "rds-data:CommitTransaction", "rds-data:RollbackTransaction"],
+         f"arn:aws:rds:*:{account}:cluster:{prefix}*", {}),
+        (["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
+         f"arn:aws:secretsmanager:*:{account}:secret:{prefix}*", {}),
+        (["kms:Decrypt"], f"arn:aws:kms:*:{account}:key/*",
+         {**project_tag,
+          "StringLike": {"kms:ViaService": ["s3.*.amazonaws.com", "secretsmanager.*.amazonaws.com"]}}),
+        (["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"],
+         f"arn:aws:cloudfront::{account}:distribution/*", project_tag),
+    ]
+    network = _workload_network(account, vpc_arn) if vpc_arn else []
+    actions = {a for group, _, _ in scoped for a in group}
+    actions.update(a for s in network if s["Effect"] == "Allow" for a in s["Action"])
+    statements = [
+        {"Effect": "Deny", "Resource": "*", "NotAction": sorted(actions)},
+        # The action ceiling above already denies access to APM's other services.
+        {"Effect": "Deny", "Action": "*",
+         "Resource": ["arn:aws:s3:::apm-*", f"arn:aws:logs:*:{account}:log-group:/aws/lambda/apm*"]},
+        {"Sid": "DenyApmTaggedResources", "Effect": "Deny", "Action": "*", "Resource": "*",
+         "Condition": {"StringEquals": {"aws:ResourceTag/managed-by": "apm"}}},
+    ]
+    for actions, resource, condition in scoped:
+        statements.append({"Effect": "Allow", "Action": actions, "Resource": resource,
+                           **({"Condition": condition} if condition else {})})
+        statements.append({"Effect": "Deny", "Action": actions, "NotResource": resource})
+        # Each requirement is independently mandatory, including when the key is missing.
+        for op, terms in condition.items():
+            statements.append({"Effect": "Deny", "Action": actions, "Resource": resource,
+                               "Condition": {op.replace("String", "StringNot", 1): terms}})
+    return doc(*statements, *network)
+
+
+def _workload_network(account, vpc_arn):
+    arn = _arn(vpc_arn)
+    if (not vpc_arn.startswith("arn:aws:ec2:") or not arn or arn[2] != account
+            or len(arn[1]) > 20 or not REGION_RE.fullmatch(arn[1])
+            or not re.fullmatch(r"vpc/vpc-(?:[0-9a-f]{8}|[0-9a-f]{17})", arn[3])):
+        raise ValueError("supply the exact ARN of a dedicated project VPC in this AWS account")
+    root = f"arn:aws:ec2:{arn[1]}:{account}:"
+    create = ["ec2:CreateNetworkInterface"]
+    maintain = ["ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]
+    read = ["ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets"]
+    in_vpc = {"ArnEquals": {"ec2:Vpc": vpc_arn}}
+    # Create authorizes the new interface and the target subnet separately. ec2:Vpc is available
+    # for the subnet and security group, but not for the new interface itself.
+    return [
+        {"Effect": "Allow", "Action": create, "Resource": root + "network-interface/*"},
+        {"Effect": "Allow", "Action": create, "Resource": [root + "subnet/*", root + "security-group/*"],
+         "Condition": in_vpc},
+        {"Effect": "Allow", "Action": maintain, "Resource": root + "network-interface/*", "Condition": in_vpc},
+        {"Effect": "Allow", "Action": read, "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": arn[1]}}},
+        # Lambda's internal provisioning calls don't include this key. Function code cannot use
+        # these EC2 permissions, even when running in the dedicated VPC.
+        {"Effect": "Deny", "Action": create + maintain + read, "Resource": "*",
+         "Condition": {"Null": {"lambda:SourceFunctionArn": "false"}}},
+    ]
+
+
 def broker_policy(account, names=None):
     """The broker (the Lambda's role) can only create and edit agent roles, only with the
     boundary attached, assume them to hand agents short-lived credentials, and read their usage."""
@@ -274,6 +388,8 @@ def broker_policy(account, names=None):
         # DescribeStacks without a stack name also needs ListStacks.
         {"Sid": "CheckStackRoles", "Effect": "Allow", "Resource": "*",
          "Action": ["cloudformation:DescribeStacks", "cloudformation:ListStacks"]},
+        {"Sid": "CheckWorkloadBoundary", "Effect": "Allow", "Action": "iam:GetPolicy",
+         "Resource": workload_boundary_arn(account, "*", n)},
         {"Sid": "NeverRemoveBoundary", "Effect": "Deny", "Resource": "*",
          "Action": ["iam:DeleteRolePermissionsBoundary", "iam:PutRolePermissionsBoundary"]},
     )
@@ -397,9 +513,52 @@ def is_blocked(action):
     return False
 
 
-def validate_request(project, actions, resources, reason):
+def validate_workload_grant(project, actions, resources, condition, account):
+    """Accept only the four workload statement forms. Each remains safe when narrowed."""
+    root = workload_roles_arn(account, project)
+    if len(resources) != 1 or not resources[0].startswith(root) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9+=,.@_-]{0,61}-\*", resources[0][len(root):]):
+        raise ValueError(f"workload roles must use {root}<Prefix>-* with no other wildcards")
+    boundary = workload_boundary_arn(account, project)
+    actual = {a.lower() for a in actions}
+    if actual <= {a.lower() for a in WORKLOAD_BOUND_ROLE_ACTIONS}:
+        if condition == {"ArnEquals": {"iam:PermissionsBoundary": boundary}}:
+            return
+        raise ValueError("workload role creation, inline policies and trust changes require the project boundary condition")
+    if actual <= {a.lower() for a in WORKLOAD_MANAGED_ACTIONS}:
+        keys = condition.get("ArnEquals", {}) if isinstance(condition, dict) else {}
+        if isinstance(keys, dict) and set(keys) == {"iam:PermissionsBoundary", "iam:PolicyARN"} and set(condition) == {"ArnEquals"}:
+            policies = keys["iam:PolicyARN"]
+            if keys["iam:PermissionsBoundary"] == boundary and _nonempty_subset(policies, WORKLOAD_MANAGED_POLICIES):
+                return
+        raise ValueError("managed policy changes require the project boundary and allow-listed Lambda policy ARNs")
+    if actual == {"iam:passrole"}:
+        keys = condition.get("StringEquals", {}) if isinstance(condition, dict) else {}
+        if isinstance(keys, dict) and set(keys) == {"iam:PassedToService"} and set(condition) == {"StringEquals"}:
+            if _nonempty_subset(keys["iam:PassedToService"], WORKLOAD_SERVICES):
+                return
+        raise ValueError("workload PassRole requires iam:PassedToService restricted to Lambda")
+    if (actual <= {a.lower() for a in WORKLOAD_LIFECYCLE_ACTIONS}
+            and condition == {"StringEquals": {"aws:PrincipalTag/project": project}}):
+        return
+    raise ValueError("invalid workload role actions or condition")
+
+
+def _nonempty_subset(values, allowed):
+    if isinstance(values, str):
+        values = [values]
+    return isinstance(values, list) and bool(values) and all(isinstance(v, str) and v in allowed for v in values)
+
+
+def legacy_pass_role(actions, resources, account):
+    """A legacy PassRole statement whose resources aren't confined to the agent role path."""
+    root = agent_roles_arn(account)[:-1]
+    return bool(_covers(actions, ["iam:PassRole"])) and any(not r.startswith(root) for r in resources)
+
+
+def validate_request(project, actions, resources, reason, *, condition=None, account=None):
     """Return a cleaned (project, actions, resources, reason) or raise ValueError."""
-    if not PROJECT_RE.match(project or ""):
+    if not PROJECT_RE.fullmatch(project or ""):
         raise ValueError("project must be lowercase letters, digits and dashes, 2-41 chars, starting with a letter")
     actions = sorted({a.strip() for a in actions if a.strip()})
     if not actions:
@@ -407,12 +566,16 @@ def validate_request(project, actions, resources, reason):
     for a in actions:
         if not ACTION_RE.match(a):
             raise ValueError(f"invalid action {a!r}; use service:Action, e.g. s3:GetObject")
-        if is_blocked(a):
+        if condition is None and is_blocked(a):
             raise ValueError(f"{a} is never grantable to agent roles (IAM, STS assume, billing, org, identity and domain registration are blocked)")
     resources = sorted({r.strip() for r in resources if r.strip()}) or ["*"]
     for r in resources:
         if r != "*" and not r.startswith("arn:"):
             raise ValueError(f"invalid resource {r!r}; use an ARN or *")
+    if condition is not None:
+        validate_workload_grant(project, actions, resources, condition, account)
+    elif account and legacy_pass_role(actions, resources, account):
+        raise ValueError("PassRole must name this deployment's agent roles or use a conditioned workload role grant")
     reason = (reason or "").strip()
     if not reason:
         raise ValueError("a reason is required")
@@ -442,10 +605,15 @@ def grants_of(r):
     if r.get("grants"):
         return [{"n": g["n"], "sid": sid(r["id"], g["n"]), "actions": g["actions"], "resources": g["resources"],
                  "suggested_hours": g.get("suggested_hours"), "expires_at": g.get("expires_at", 0),
-                 "ended": g.get("ended", "")} for g in r["grants"]]
+                 "ended": g.get("ended", ""), **grant_condition(g)} for g in r["grants"]]
     ended = r["status"] if r.get("status") in ("revoked", "expired") else ""
     return [{"n": 1, "sid": sid(r["id"]), "actions": r["actions"], "resources": r["resources"],
-             "suggested_hours": r.get("suggested_hours"), "expires_at": r.get("expires_at", 0), "ended": ended}]
+             "suggested_hours": r.get("suggested_hours"), "expires_at": r.get("expires_at", 0), "ended": ended,
+             **grant_condition(r)}]
+
+
+def grant_condition(grant):
+    return {"condition": grant["condition"]} if "condition" in grant else {}
 
 
 def live_grants(r):
@@ -473,16 +641,22 @@ def iso(ts):
 def grants_document(requests):
     """The project role's whole grants policy, built from its approved requests: one statement per
     grant that hasn't ended."""
-    return doc(*[statement(g["sid"], g["actions"], g["resources"], g["expires_at"])
+    return doc(*[grant_statement(g)
                  for r in sorted(requests, key=lambda r: r["id"]) for g in live_grants(r)])
 
 
-def statement(statement_sid, actions, resources, expires_at=0):
+def grant_statement(g):
+    return statement(g["sid"], g["actions"], g["resources"], g["expires_at"], g.get("condition"))
+
+
+def statement(statement_sid, actions, resources, expires_at=0, condition=None):
     """One grant. A time-limited one carries its end in a condition, so IAM ends it by itself, also
     for credentials already handed out; the sweep removes it from the policy afterwards."""
     stmt = {"Sid": statement_sid, "Effect": "Allow", "Action": actions, "Resource": resources}
-    if expires_at:
-        stmt["Condition"] = {"DateLessThan": {"aws:CurrentTime": iso(expires_at)}}
+    if condition or expires_at:
+        stmt["Condition"] = dict(condition or {})
+        if expires_at:
+            stmt["Condition"]["DateLessThan"] = {"aws:CurrentTime": iso(expires_at)}
     return stmt
 
 
@@ -508,6 +682,11 @@ def dumps(policy):
 
 # What a time limit adds to a statement. Every end is written the same way, so it's a constant.
 CONDITION_CHARS = len(dumps(statement("x", [], [], 1))) - len(dumps(statement("x", [], [])))
+
+
+def time_limit_chars(grant):
+    without_expiry = {**grant, "expires_at": 0}
+    return size(grant_statement({**without_expiry, "expires_at": 1})) - size(grant_statement(without_expiry))
 
 
 def size(document):

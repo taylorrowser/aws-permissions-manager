@@ -43,16 +43,19 @@ def model_input(r, approved, risk):
     label, each grant with its own risk if it has several, and the project's existing grants
     (actions and resources only). Never keys, sessions, requester names or other projects.
     r: the request; approved: its project's approved requests; risk(grants) -> label."""
-    from .policy import grants_of, live_grants
+    from .policy import grant_condition, grants_of, live_grants
     grants = grants_of(r)
     out = {"project": r["project"], "reason": r["reason"], "actions": r["actions"], "resources": r["resources"],
            "risk": risk(grants),
-           "existing_grants": [{"actions": g["actions"], "resources": g["resources"]}
+           "existing_grants": [{"actions": g["actions"], "resources": g["resources"], **grant_condition(g)}
                                for x in approved if x["project"] == r["project"] and x["id"] != r["id"]
                                for g in live_grants(x)]}
     if len(grants) > 1:
-        out["grants"] = [{"grant": g["n"], "actions": g["actions"], "resources": g["resources"], "risk": risk([g])}
+        out["grants"] = [{"grant": g["n"], "actions": g["actions"], "resources": g["resources"], "risk": risk([g]),
+                          **grant_condition(g)}
                          for g in grants]
+    else:
+        out.update(grant_condition(grants[0]))
     return out
 
 

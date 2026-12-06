@@ -477,3 +477,11 @@ Nothing below is done by this PR, and each step needs its own authorization. In 
     release channels;
   - SST's per-PR stage lifecycle (not adopted as a framework);
   - [GitHub OIDC in AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws).
+
+## Workload boundaries
+
+Deploying APM updates the agent boundary and the broker's read permission for
+workload policy ARNs. The workload boundaries themselves are per-project,
+owner-managed IAM policies; they are independent of APM stage cleanup and
+release promotion. See [Workload roles](workload-roles.md) for the one-time
+owner setup, request shape and CDK deployment contract.
