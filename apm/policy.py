@@ -309,14 +309,12 @@ def workload_boundary(account, project, vpc_arn=None):
          f"arn:aws:rds:*:{account}:cluster:{prefix}*", {}),
         (["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
          f"arn:aws:secretsmanager:*:{account}:secret:{prefix}*", {}),
-        (["kms:Decrypt"], f"arn:aws:kms:*:{account}:key/*",
-         {**project_tag,
-          "StringLike": {"kms:ViaService": ["s3.*.amazonaws.com", "secretsmanager.*.amazonaws.com"]}}),
         (["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"],
          f"arn:aws:cloudfront::{account}:distribution/*", project_tag),
     ]
     network = _workload_network(account, vpc_arn) if vpc_arn else []
     actions = {a for group, _, _ in scoped for a in group}
+    actions.add("kms:Decrypt")
     actions.update(a for s in network if s["Effect"] == "Allow" for a in s["Action"])
     statements = [
         {"Effect": "Deny", "Resource": "*", "NotAction": sorted(actions)},
@@ -329,12 +327,42 @@ def workload_boundary(account, project, vpc_arn=None):
     for actions, resource, condition in scoped:
         statements.append({"Effect": "Allow", "Action": actions, "Resource": resource,
                            **({"Condition": condition} if condition else {})})
-        statements.append({"Effect": "Deny", "Action": actions, "NotResource": resource})
+        # The action ceiling already denies all other actions. Use a service
+        # wildcard in the scope denies to stay within the managed policy limit.
+        deny_action = actions[0].split(":", 1)[0] + ":*"
+        statements.append({"Effect": "Deny", "Action": deny_action, "NotResource": resource})
         # Each requirement is independently mandatory, including when the key is missing.
         for op, terms in condition.items():
-            statements.append({"Effect": "Deny", "Action": actions, "Resource": resource,
+            statements.append({"Effect": "Deny", "Action": deny_action, "Resource": "*",
                                "Condition": {op.replace("String", "StringNot", 1): terms}})
-    return doc(*statements, *network)
+    return doc(*statements, *_workload_decrypt(account, project, prefix), *network)
+
+
+def _workload_decrypt(account, project, prefix):
+    key = f"arn:aws:kms:*:{account}:key/*"
+    tagged_project = {"aws:ResourceTag/apm-project": project}
+    alias = {"kms:ResourceAliases": "alias/aws/secretsmanager"}
+    secrets_manager = {"kms:ViaService": "secretsmanager.*.amazonaws.com"}
+    via_service = {"kms:ViaService": ["s3.*.amazonaws.com", secrets_manager["kms:ViaService"]]}
+    secret = {"kms:EncryptionContext:SecretARN": f"arn:aws:secretsmanager:*:{account}:secret:{prefix}*"}
+    decrypt = {"Action": "kms:Decrypt", "Resource": key}
+    deny = {"Effect": "Deny", "Action": "kms:Decrypt", "Resource": "*"}
+    # The AWS-managed key cannot be project-tagged. For untagged keys the
+    # service, AWS-managed alias and project secret must all match.
+    return [
+        {**decrypt, "Effect": "Allow",
+         "Condition": {"StringEquals": tagged_project, "StringLike": via_service}},
+        {**decrypt, "Effect": "Allow",
+         "Condition": {"ForAnyValue:StringEquals": alias, "StringLike": {**secrets_manager, **secret}}},
+        {"Effect": "Deny", "Action": "kms:Decrypt", "NotResource": key},
+        {**deny, "Condition": {"StringNotLike": via_service}},
+        {**deny,
+         "Condition": {"StringNotEquals": tagged_project, "StringNotLike": secrets_manager}},
+        {**deny,
+         "Condition": {"StringNotEquals": tagged_project, "ForAllValues:StringNotEquals": alias}},
+        {**deny,
+         "Condition": {"StringNotEquals": tagged_project, "StringNotLike": secret}},
+    ]
 
 
 def _workload_network(account, vpc_arn):
