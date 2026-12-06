@@ -44,11 +44,18 @@ projects with overlapping names. The execution role's policies should still
 name only the resources it actually needs.
 
 For a VPC Lambda, render the boundary with `--vpc-arn <project-vpc-arn>`.
-Use a dedicated project VPC, since the boundary allows ENI operations
-throughout that VPC. Function code cannot use the ENI permissions. The default
-boundary has no EC2 access. If the stack also creates the VPC, provision it
-before enabling the VPC Lambda so the owner can add the exact ARN to the
-boundary policy.
+Use a dedicated project VPC. Lambda checks ENI permissions against a wildcard
+resource before attaching the function. EC2 then authorizes real requests
+against concrete resources. The boundary rejects other regions and explicitly
+denies operations on existing interfaces, or creation against subnets and
+security groups, when the EC2 VPC context is missing or differs from the
+dedicated VPC. EC2 checks a new interface separately from its subnet and
+security groups. The boundary denies EC2 access to function code using
+`lambda:SourceFunctionArn`. Lambda uses the directly assumed execution role
+for provisioning, so the boundary does not rely on a forwarded-access
+session key such as `aws:CalledVia`. Keep the role trust and `PassRole`
+restricted to Lambda. The default boundary has no EC2 access. Provision
+the VPC before rendering its boundary. [Lambda VPC permissions](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html) · [EC2 authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ec2.html)
 
 If the dashboard reports a legacy PassRole grant, revoke the old grant first
 and wait for it to disappear from the project. If needed, replace it with a
@@ -61,7 +68,7 @@ arguments. Substitute the account and staging bucket before requesting. Include
 the managed-policy grant only when the synthesized template attaches a listed
 policy. The example includes both AWS Lambda policies for apps with VPC
 functions. Use just the basic execution policy when that's all the template
-attaches. Each grant gets its own expiry, including the four IAM action sets.
+attaches. Each grant gets its own expiry, including the four IAM action sets. A cleanup-only grant for `iam:DeleteRole` and `iam:DeleteRolePolicy` can use one exact role ARN in the project path with the same principal-tag condition as the lifecycle grant.
 The `apm request` CLI also accepts each of these grant objects as a JSON
 argument to `--grant`.
 
