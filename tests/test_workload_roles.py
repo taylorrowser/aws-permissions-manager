@@ -135,6 +135,25 @@ def test_rejects_out_of_scope_workload_grants(grant):
                                 condition=grant.get("condition"), account=ACCOUNT)
 
 
+def test_exact_workload_cleanup_is_limited_to_the_project_and_delete_actions():
+    target = ROLE + "Api"
+    condition = {"StringEquals": {"aws:PrincipalTag/project": PROJECT}}
+    actions = ["iam:DeleteRole", "iam:DeleteRolePolicy"]
+    assert policy.validate_request(PROJECT, actions, [target], "recover", condition=condition,
+                                   account=ACCOUNT)[2] == [target]
+    for invalid_actions, invalid_resources, invalid_condition in [
+        (["iam:TagRole"], [target], condition),
+        (actions, [target, ROLE + "Migration"], condition),
+        (actions, [target.replace(f"apm-workloads/{PROJECT}/", "")], condition),
+        (actions, [target.replace(f"/{PROJECT}/", "/other/")], condition),
+        (actions, [target.replace("role/apm-workloads/" + PROJECT + "/", "role/apm-workloads/" + PROJECT + "/nested/")], condition),
+        (actions, [target], {"StringEquals": {"aws:PrincipalTag/project": "other"}}),
+    ]:
+        with pytest.raises(ValueError):
+            policy.validate_request(PROJECT, invalid_actions, invalid_resources, "recover",
+                                    condition=invalid_condition, account=ACCOUNT)
+
+
 def evaluate(document, action, resource, **context):
     """Evaluate the action, ARN and condition operators used by the generated policies."""
     def resolves(pattern):
@@ -153,7 +172,9 @@ def evaluate(document, action, resource, **context):
             continue
         for op, terms in s.get("Condition", {}).items():
             if not all((("true" if k not in context else "false") == v) if op == "Null" else
-                       matches(context.get(k, "\0"), v, wildcard=op.endswith("Like")) != ("Not" in op)
+                       (op.endswith("IfExists") and k not in context) or
+                       matches(context.get(k, "\0"), v, wildcard=op.removesuffix("IfExists").endswith("Like"))
+                       != ("Not" in op)
                        for k, v in terms.items()):
                 break
         else:
@@ -216,7 +237,7 @@ def test_vpc_opt_in_confines_eni_mutations_even_for_directly_assumed_credentials
     vpc = root + "vpc/vpc-0123456789abcdef0"
     other = root + "vpc/vpc-1123456789abcdef0"
     doc = policy.workload_boundary(ACCOUNT, PROJECT, vpc)
-    longest_vpc = root.replace("us-east-1", "ap-southeast-2") + "vpc/vpc-0123456789abcdef0"
+    longest_vpc = root.replace("us-east-1", "ab-xxxxxxxxxxxxxxx-1") + "vpc/vpc-0123456789abcdef0"
     assert policy.size(policy.workload_boundary(ACCOUNT, "a" * 41, longest_vpc)) <= 6144
     with pytest.raises(ValueError, match="exact ARN"):
         policy.workload_boundary(ACCOUNT, PROJECT, root + "vpc/*")
@@ -226,13 +247,27 @@ def test_vpc_opt_in_confines_eni_mutations_even_for_directly_assumed_credentials
     assert evaluate(doc, create, eni) == "Allow"
     for target in [root + "subnet/subnet-example", root + "security-group/sg-example"]:
         assert evaluate(doc, create, target, **{"ec2:Vpc": vpc}) == "Allow"
-        assert evaluate(doc, create, target, **{"ec2:Vpc": other}) != "Allow"
-        assert evaluate(doc, create, target) != "Allow"
+        assert evaluate(doc, create, target, **{"ec2:Vpc": other}) == "Deny"
+        assert evaluate(doc, create, target) == "Deny"
     for action in ["ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]:
         assert evaluate(doc, action, eni, **{"ec2:Vpc": vpc}) == "Allow"
-        assert evaluate(doc, action, eni, **{"ec2:Vpc": other}) != "Allow"
-        assert evaluate(doc, action, eni) != "Allow"
+        assert evaluate(doc, action, eni, **{"ec2:Vpc": other}) == "Deny"
+        assert evaluate(doc, action, eni) == "Deny"
         assert evaluate(doc, action, eni, **{"ec2:Vpc": vpc, "lambda:SourceFunctionArn": "function"}) == "Deny"
+
+
+@pytest.mark.parametrize("action", [
+    "CreateNetworkInterface", "DeleteNetworkInterface", "AssignPrivateIpAddresses", "UnassignPrivateIpAddresses",
+    "DescribeNetworkInterfaces", "DescribeSubnets", "DescribeSecurityGroups", "DescribeVpcs",
+])
+def test_lambda_preflight_without_resource_context(action):
+    vpc = f"arn:aws:ec2:us-east-1:{ACCOUNT}:vpc/vpc-0123456789abcdef0"
+    boundary = policy.workload_boundary(ACCOUNT, PROJECT, vpc)
+    action = f"ec2:{action}"
+    assert evaluate(boundary, action, "*") == "Allow"
+    assert evaluate(boundary, action, "*", **{"aws:RequestedRegion": "us-west-2"}) != "Allow"
+    assert evaluate(boundary, action, "*", **{"lambda:SourceFunctionArn": "function"}) == "Deny"
+    assert evaluate(boundary, "ec2:RunInstances", "*") == "Deny"
 
 
 def test_cli_preserves_conditions_over_http():

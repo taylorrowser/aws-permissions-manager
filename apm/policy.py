@@ -343,22 +343,25 @@ def _workload_network(account, vpc_arn):
             or len(arn[1]) > 20 or not REGION_RE.fullmatch(arn[1])
             or not re.fullmatch(r"vpc/vpc-(?:[0-9a-f]{8}|[0-9a-f]{17})", arn[3])):
         raise ValueError("supply the exact ARN of a dedicated project VPC in this AWS account")
-    root = f"arn:aws:ec2:{arn[1]}:{account}:"
-    create = ["ec2:CreateNetworkInterface"]
+    create = "ec2:CreateNetworkInterface"
     maintain = ["ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]
-    read = ["ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets"]
-    in_vpc = {"ArnEquals": {"ec2:Vpc": vpc_arn}}
-    # Create authorizes the new interface and the target subnet separately. ec2:Vpc is available
-    # for the subnet and security group, but not for the new interface itself.
+    read = ["ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets", "ec2:DescribeSecurityGroups", "ec2:DescribeVpcs"]
+    outside_vpc = {"ArnNotEquals": {"ec2:Vpc": vpc_arn}}
+    # Lambda preflights these actions on "*" without an EC2 VPC context. EC2
+    # authorizes real calls against concrete ARNs. Deny missing or wrong VPC
+    # context on existing interfaces and on the targets of interface creation.
+    # EC2 separately evaluates the new interface, which has no VPC context yet.
     return [
-        {"Effect": "Allow", "Action": create, "Resource": root + "network-interface/*"},
-        {"Effect": "Allow", "Action": create, "Resource": [root + "subnet/*", root + "security-group/*"],
-         "Condition": in_vpc},
-        {"Effect": "Allow", "Action": maintain, "Resource": root + "network-interface/*", "Condition": in_vpc},
-        {"Effect": "Allow", "Action": read, "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": arn[1]}}},
-        # Lambda's internal provisioning calls don't include this key. Function code cannot use
-        # these EC2 permissions, even when running in the dedicated VPC.
-        {"Effect": "Deny", "Action": create + maintain + read, "Resource": "*",
+        {"Effect": "Allow", "Action": [create] + maintain + read, "Resource": "*",
+         "Condition": {"StringEqualsIfExists": {"aws:RequestedRegion": arn[1]}}},
+        {"Effect": "Deny", "Action": create,
+         "Resource": ["arn:aws:ec2:*:*:subnet/*", "arn:aws:ec2:*:*:security-group/*"],
+         "Condition": outside_vpc},
+        {"Effect": "Deny", "Action": maintain, "Resource": "arn:aws:ec2:*:*:network-interface/*",
+         "Condition": outside_vpc},
+        # Lambda's internal provisioning calls don't include this key. Function
+        # code cannot use EC2, even while running in the dedicated VPC.
+        {"Effect": "Deny", "Action": "ec2:*", "Resource": "*",
          "Condition": {"Null": {"lambda:SourceFunctionArn": "false"}}},
     ]
 
@@ -516,11 +519,15 @@ def is_blocked(action):
 def validate_workload_grant(project, actions, resources, condition, account):
     """Accept only the four workload statement forms. Each remains safe when narrowed."""
     root = workload_roles_arn(account, project)
-    if len(resources) != 1 or not resources[0].startswith(root) or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9+=,.@_-]{0,61}-\*", resources[0][len(root):]):
-        raise ValueError(f"workload roles must use {root}<Prefix>-* with no other wildcards")
-    boundary = workload_boundary_arn(account, project)
+    name = resources[0][len(root):] if len(resources) == 1 and resources[0].startswith(root) else ""
     actual = {a.lower() for a in actions}
+    prefix = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+=,.@_-]{0,61}-\*", name)
+    exact_cleanup = actual <= {"iam:deleterole", "iam:deleterolepolicy"} and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9+=,.@_-]{0,63}", name
+    )
+    if not (prefix or exact_cleanup):
+        raise ValueError(f"workload roles must use {root}<Prefix>-*, or one exact project role for cleanup")
+    boundary = workload_boundary_arn(account, project)
     if actual <= {a.lower() for a in WORKLOAD_BOUND_ROLE_ACTIONS}:
         if condition == {"ArnEquals": {"iam:PermissionsBoundary": boundary}}:
             return
