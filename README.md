@@ -68,6 +68,14 @@ aws ssm put-parameter --name /apm/workos-api-key --type SecureString --value "$(
 
 ## Use it
 
+The [optional APM runner for ALM test stacks](docs/alm.md) is disabled by default.
+DOC-8 Rev B PAR-499 limits this isolated owner route to fresh temporary Hosted
+dry runs, proof builds and approved qualification probes. The lead needs separate
+stakeholder approval for deployment, live tests (each stack probe separately)
+and activation after reviewing live evidence for that path. Until activation,
+allow only those approved tests and their cleanup. This adds no hosted broker
+or agent permissions.
+
 **On your phone:**
 1. Open the site and sign in.
 2. Install it. On iPhone or iPad, tap Share and then Add to Home Screen, then open it from the Home Screen. iOS only allows web push for Home Screen apps (iOS 16.4 or later). On Android or desktop Chrome or Edge, use **Install app** on the Settings screen or the browser's install option.
